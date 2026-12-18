@@ -6,7 +6,6 @@ edition = "2024"
 description = "QR code file transfers"
 keywords = ["qrcode", "iroh"]
 categories = ["command-line-utilities"]
-homepage = "https://github.com/cibyr/qftf/"
 repository = "https://github.com/cibyr/qftf/"
 readme = "README.md"
 license = "WTFPL"
@@ -17,20 +16,46 @@ path-guid = "935A3186-C01F-49C4-AD59-E917742AE5E4"
 license = false
 eula = false
 
+[features]
+default = ["gui"]
+# The desktop app. Without this feature you get just the protocol library,
+# which is what qftf-web uses (and which builds for wasm).
+gui = [
+    "dep:fltk",
+    "dep:human-repr",
+    "dep:qrcode",
+    "dep:rand",
+    "dep:tracing-subscriber",
+    "iroh/fast-apple-datapath",
+    "iroh/metrics",
+    "iroh/portmapper",
+    "tokio/fs",
+    "tokio/macros",
+    "tokio/rt-multi-thread",
+]
+
+[[bin]]
+name = "qftf"
+required-features = ["gui"]
+
 [dependencies]
 anyhow = "1.0"
-fltk = { version = "1.5", features = ["fltk-bundled", "use-ninja"] }
-iroh = "1.0"
-qrcode = "0.14"
-rand = "0.10"
-tokio = "1.52"
-tokio-util = "0.7.18"
-tracing = "0.1.44"
-serde_json = "1.0"
+fltk = { version = "1.5", features = ["fltk-bundled", "use-ninja"], optional = true }
+human-repr = { version = "1.1.0", features = ["space", "iec", "1024"], optional = true }
+iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
+n0-future = "0.3"
+percent-encoding = "2.3"
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"], optional = true }
+rand = { version = "0.10", optional = true }
 serde = { version = "1.0", features = ["derive"] }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-human-repr = { version = "1.1.0", features = ["space", "iec", "1024"] }
-strum = { version = "0.28", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.54", default-features = false, features = ["io-util"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.54", features = ["fs", "macros", "rt-multi-thread"] }
 
 # The profile that 'dist' will build with
 [profile.dist]

@@ -1,6 +1,5 @@
-use anyhow::Result;
-use fltk::app::App;
-use fltk::app::Receiver;
+use anyhow::{Context, Result, bail, ensure};
+use fltk::app::{App, Receiver, Sender};
 use fltk::enums::Color;
 use fltk::frame::Frame;
 use fltk::image::SvgImage;
@@ -8,21 +7,15 @@ use fltk::misc::Progress as ProgressBar;
 use fltk::{app, prelude::*, window::Window};
 use human_repr::{HumanCount, HumanDuration, HumanThroughput};
 use iroh::Endpoint;
-use iroh::EndpointAddr;
 use iroh::endpoint::presets;
 use qrcode::QrCode;
 use qrcode::render::svg;
 use rand::Rng;
-use serde::{Deserialize, Serialize};
 use std::env;
 use std::future::Future;
-use std::io;
-use std::mem::MaybeUninit;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use strum::Display;
 use tokio::fs::File;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
@@ -30,86 +23,34 @@ use qftf::*;
 
 const URL_PREFIX_ENV: &str = "QFTF_URL_PREFIX";
 const DEFAULT_URL_PREFIX: &str = "https://cibyr.github.io/qftf-web/";
+/// How often the text in the window is updated
 const UPDATE_PERIOD: Duration = Duration::from_millis(500);
+/// How often the progress bar is updated
+const PROGRESS_PERIOD: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Serialize, Deserialize)]
-struct FileTransfer {
-    /// Public key of sender
-    addr: EndpointAddr,
-    /// Name of the file to transfer
-    name: String,
-    /// File size in bytes
-    size: u64,
-    /// Random 8 bytes
-    token: [u8; 8],
+/// What the transfer task tells the UI
+enum Event {
+    /// The transfer has started
+    Started { name: String, size: u64 },
+    /// This many bytes have been transferred so far
+    Progress(u64),
+    /// The transfer is over, one way or the other
+    Finished(Result<()>),
 }
 
-struct Progress {
-    name: String,
-    bytes_sent: u64,
-    total_size: u64,
-    finished: bool,
-}
-
-#[derive(Display)]
+#[derive(Clone, Copy)]
 enum Direction {
     Sending,
-    Receving,
+    Receiving,
 }
 
-/// Copy data from a reader to a writer with progress callbacks
-///
-/// Similar to `tokio::io::copy`, but calls the provided callback function
-/// whenever a chunk of data is copied, providing the total bytes copied so far.
-///
-/// # Parameters
-/// * `reader` - The source implementing AsyncRead
-/// * `writer` - The destination implementing AsyncWrite
-/// * `on_progress` - A callback function that takes the total bytes copied so far
-///
-/// # Returns
-/// The total number of bytes copied
-pub async fn copy_with_progress<R, W, F, Fut>(
-    mut reader: R,
-    mut writer: W,
-    mut on_progress: F,
-) -> io::Result<u64>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-    F: FnMut(u64) -> Fut,
-    Fut: Future<Output = ()>,
-{
-    let buf_size = 8 * 1024; // 8KB buffer
-    let mut buffer = vec![MaybeUninit::uninit(); buf_size];
-    let mut total_bytes = 0;
-
-    loop {
-        let mut read_buf = tokio::io::ReadBuf::uninit(&mut buffer);
-        reader.read_buf(&mut read_buf).await?;
-        let filled = read_buf.filled();
-        let bytes_read = filled.len();
-        if bytes_read == 0 {
-            break;
+impl Direction {
+    fn verb(self) -> &'static str {
+        match self {
+            Direction::Sending => "Sending",
+            Direction::Receiving => "Receiving",
         }
-
-        writer.write_all(filled).await?;
-        total_bytes += bytes_read as u64;
-
-        // Call the progress callback with the current total
-        on_progress(total_bytes).await;
     }
-
-    writer.flush().await?;
-    Ok(total_bytes)
-}
-
-/// Drive an incoming connection through the iroh 1.0 accept handshake.
-///
-/// `Endpoint::accept` yields an `Incoming`; we must explicitly accept it and
-/// then await the handshake to obtain a `Connection`.
-async fn accept_connection(incoming: iroh::endpoint::Incoming) -> Result<iroh::endpoint::Connection> {
-    Ok(incoming.accept()?.await?)
 }
 
 struct UI {
@@ -121,16 +62,16 @@ struct UI {
 
 impl UI {
     /// Create the UI (initially showing the URL code for the given URL)
-    fn create(title: &str, url: &str) -> Self {
+    fn create(title: &str, url: &str) -> Result<Self> {
         let app = app::App::default();
 
-        let code = QrCode::new(url).unwrap();
+        let code = QrCode::new(url).context("couldn't make a QR code")?;
         let svg = code
             .render::<svg::Color>()
             .quiet_zone(true)
             .min_dimensions(400, 400)
             .build();
-        let image = SvgImage::from_data(&svg).unwrap();
+        let image = SvgImage::from_data(&svg)?;
         let width = image.width();
         let height = image.height();
 
@@ -146,63 +87,75 @@ impl UI {
         window.end();
         window.show();
 
-        Self {
+        Ok(Self {
             app,
             window,
             frame,
             progress_bar,
-        }
+        })
     }
 
-    /// UI during transfer
-    fn display_progress(&mut self, direction: Direction, progress_receiver: Receiver<Progress>) {
-        let mut started = false;
+    /// UI during transfer. Returns when the transfer is over or the window is closed.
+    fn display_progress(&mut self, direction: Direction, events: Receiver<Event>) -> Result<()> {
+        let mut name = String::new();
+        let mut size = 0;
         let mut start = Instant::now();
-        let mut last_update = start - UPDATE_PERIOD;
+        let mut last_update = None;
         while self.app.wait() {
-            if let Some(progress) = progress_receiver.recv() {
-                if progress.finished {
-                    app::quit();
-                    break;
-                }
-                let now = Instant::now();
-                if !started {
-                    if matches!(direction, Direction::Receving) {
-                        self.window
-                            .set_label(&format!("QFTF - Receiving {}", progress.name));
+            while let Some(event) = events.recv() {
+                let bytes = match event {
+                    Event::Started {
+                        name: file_name,
+                        size: file_size,
+                    } => {
+                        if matches!(direction, Direction::Receiving) {
+                            self.window
+                                .set_label(&format!("QFTF - Receiving {file_name}"));
+                        }
+                        self.progress_bar.set_minimum(0.0);
+                        self.progress_bar.set_maximum(file_size as f64);
+                        self.progress_bar.show();
+                        name = file_name;
+                        size = file_size;
+                        start = Instant::now();
+                        continue;
                     }
-                    self.progress_bar.set_minimum(0.0);
-                    self.progress_bar.set_maximum(progress.total_size as f64);
-                    self.progress_bar.show();
-                    start = now;
-                    started = true;
-                    continue;
-                }
-                self.progress_bar.set_value(progress.bytes_sent as f64);
-                if now - last_update < UPDATE_PERIOD {
+                    Event::Progress(bytes) => bytes,
+                    Event::Finished(result) => return result,
+                };
+
+                self.progress_bar.set_value(bytes as f64);
+                let now = Instant::now();
+                if last_update.is_some_and(|last| now - last < UPDATE_PERIOD) {
                     continue;
                 }
 
                 let seconds_so_far = (now - start).as_secs_f64();
-                let rate = progress.bytes_sent as f64 / seconds_so_far;
-                let remaining_bytes = progress.total_size - progress.bytes_sent;
+                let rate = bytes as f64 / seconds_so_far;
+                let remaining_bytes = size.saturating_sub(bytes);
                 let remaining_time = Duration::try_from_secs_f64(remaining_bytes as f64 / rate)
                     .map(|d| d.human_duration().to_string());
                 self.frame.set_image::<SvgImage>(None);
                 self.frame.set_label(&format!(
-                    "{} {}\n
-                    {} / {}\n
-                    {} remaining ({})",
-                    direction,
-                    progress.name,
-                    progress.bytes_sent.human_count_bytes(),
-                    progress.total_size.human_count_bytes(),
+                    "{} {}\n\n{} / {}\n\n{} remaining ({})",
+                    direction.verb(),
+                    name,
+                    bytes.human_count_bytes(),
+                    size.human_count_bytes(),
                     remaining_time.as_deref().unwrap_or("forever"),
                     rate.human_throughput_bytes()
                 ));
-                last_update = now;
+                last_update = Some(now);
             }
         }
+
+        bail!("window closed before the transfer finished")
+    }
+
+    /// Take the window off the screen
+    fn close(mut self) {
+        self.window.hide();
+        app::flush();
     }
 }
 
@@ -227,216 +180,186 @@ impl UI {
 //  * Scan both QR codes
 //  * (maybe) display metadata
 //  * Connect to receiver, send FT struct
+//
+// The protocol itself is in lib.rs. What's here is the files and the window.
 
-async fn send_file(path: &str) -> Result<()> {
-    // Create an endpoint, it allows creating and accepting
-    // connections in the iroh p2p world
+/// Create an endpoint, it allows creating and accepting
+/// connections in the iroh p2p world
+async fn bind_endpoint() -> Result<Endpoint> {
     let endpoint = Endpoint::builder(presets::N0)
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await?;
 
+    // Wait for us to have a home relay
+    endpoint.online().await;
+
+    Ok(endpoint)
+}
+
+fn url_prefix() -> String {
+    env::var(URL_PREFIX_ENV).unwrap_or_else(|_| DEFAULT_URL_PREFIX.to_string())
+}
+
+/// Pass progress on to the UI, but no faster than it has any use for
+fn report_progress(events: Sender<Event>) -> impl FnMut(u64) {
+    let mut last_report = Instant::now();
+    move |bytes| {
+        let now = Instant::now();
+        if now - last_report >= PROGRESS_PERIOD {
+            events.send(Event::Progress(bytes));
+            last_report = now;
+        }
+    }
+}
+
+/// A file that is being received. Unless the transfer completes, it is
+/// deleted again rather than left looking like the real thing.
+struct PartialFile {
+    file: File,
+    path: PathBuf,
+    complete: bool,
+}
+
+impl PartialFile {
+    async fn create(path: &Path) -> Result<Self> {
+        let file = File::create_new(path)
+            .await
+            .with_context(|| format!("couldn't create {}", path.display()))?;
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            complete: false,
+        })
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.complete
+            && let Err(cause) = std::fs::remove_file(&self.path)
+        {
+            warn!("couldn't delete partial {}: {}", self.path.display(), cause);
+        }
+    }
+}
+
+/// Run `transfer` in the background and the UI in the foreground
+async fn run<F, Fut>(
+    endpoint: Endpoint,
+    mut ui: UI,
+    direction: Direction,
+    transfer: F,
+) -> Result<()>
+where
+    F: FnOnce(Endpoint, Sender<Event>) -> Fut,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    let (sender, receiver) = app::channel::<Event>();
+    let transfer = transfer(endpoint.clone(), sender);
+    let task = tokio::spawn(async move {
+        let result = transfer.await;
+        sender.send(Event::Finished(result));
+    });
+
+    let result = ui.display_progress(direction, receiver);
+    ui.close();
+    if result.is_ok() {
+        println!("Done!");
+    }
+
+    // If the window was closed early then the transfer is still going. Stop
+    // it, and wait for it to clean up after itself.
+    task.abort();
+    task.await.ok();
+
+    // Hang up properly. A peer that just sees us vanish can't tell whether
+    // the transfer worked.
+    endpoint.close().await;
+
+    result
+}
+
+async fn send_file(path: &str) -> Result<()> {
     // Open the file, learn its length
     let path = Path::new(path);
-    let file = File::open(path).await?;
-    let file_name = path.file_name().expect("file has no name");
-    let file_size = file.metadata().await?.len();
+    let file = File::open(path)
+        .await
+        .with_context(|| format!("couldn't open {}", path.display()))?;
+    let metadata = file.metadata().await?;
+    ensure!(metadata.is_file(), "{} is not a file", path.display());
+    let file_name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name", path.display()))?;
 
     // Generate a random 8-byte token
     let mut token = [0u8; 8];
-    let mut rng = rand::rng();
-    rng.fill_bytes(&mut token);
+    rand::rng().fill_bytes(&mut token);
 
-    // Wait for us to have a home relay
-    endpoint.online().await;
+    let endpoint = bind_endpoint().await?;
 
     let transfer = FileTransfer {
         addr: endpoint.addr(),
         name: file_name.to_string_lossy().into_owned(),
-        size: file_size,
+        size: metadata.len(),
         token,
     };
 
     info!("Sending {:?}", &transfer);
-    let transfer_json = serde_json::to_string(&transfer)?;
-    let env_url = env::var(URL_PREFIX_ENV);
-    let url_prefix = env_url.as_deref().unwrap_or(DEFAULT_URL_PREFIX);
-    let url = format!("{url_prefix}#{TX_PREFIX}{transfer_json}");
+    let url = tx_url(&url_prefix(), &transfer)?;
     println!("URL: {url}");
 
     let title = format!("QFTF - Sending {}", transfer.name);
-    let mut ui = UI::create(&title, &url);
+    let ui = UI::create(&title, &url)?;
 
-    let (progress_sender, progress_receiver) = app::channel::<Progress>();
-
-    tokio::spawn(async move {
-        loop {
-            let Some(incoming) = endpoint.accept().await else {
-                break;
-            };
-            let connection = match accept_connection(incoming).await {
-                Ok(connection) => connection,
-                Err(cause) => {
-                    warn!("error accepting connection: {}", cause);
-                    // if accept fails, we want to continue accepting connections
-                    continue;
-                }
-            };
-            let remote_id = &connection.remote_id();
-            info!("got connection from {}", remote_id);
-            let (mut s, mut r) = match connection.accept_bi().await {
-                Ok(x) => x,
-                Err(cause) => {
-                    warn!("error accepting stream: {}", cause);
-                    // if accept_bi fails, we want to continue accepting connections
-                    continue;
-                }
-            };
-            info!("accepted stream from {}", remote_id);
-            // read the token and verify it
-            let mut buf = [0u8; 8];
-            r.read_exact(&mut buf).await?;
-            anyhow::ensure!(buf == transfer.token, "invalid token");
-
-            progress_sender.send(Progress {
-                name: transfer.name.clone(),
-                bytes_sent: 0,
-                total_size: transfer.size,
-                finished: false,
-            });
-
-            // Send the file
-            let _bytes_sent = copy_with_progress(file, &mut s, |bytes_sent| {
-                let name = transfer.name.clone();
-                let size = transfer.size;
-                async move {
-                    progress_sender.send(Progress {
-                        name,
-                        bytes_sent,
-                        total_size: size,
-                        finished: false,
-                    });
-                }
-            })
-            .await?;
-            s.finish()?;
-            s.stopped().await?;
-            info!("Transfer complete!");
-            progress_sender.send(Progress {
+    run(
+        endpoint,
+        ui,
+        Direction::Sending,
+        |endpoint, events| async move {
+            let upload = wait_for_receiver(&endpoint, &transfer.token).await?;
+            events.send(Event::Started {
                 name: transfer.name,
-                bytes_sent: transfer.size,
-                total_size: transfer.size,
-                finished: true,
+                size: transfer.size,
             });
-
-            break;
-        }
-
-        Ok(())
-    });
-
-    ui.display_progress(Direction::Sending, progress_receiver);
-
-    println!("Done!");
-    Ok(())
+            upload
+                .send(file, transfer.size, report_progress(events))
+                .await
+        },
+    )
+    .await
 }
 
 async fn receive_file() -> Result<()> {
-    //  * create endpoint
-    let endpoint = Endpoint::builder(presets::N0)
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await?;
-
-    // Wait for us to have a home relay
-    endpoint.online().await;
+    let endpoint = bind_endpoint().await?;
 
     //  * display QR code ("qftf-rx:<EndpointAddr>")
-    let addr = endpoint.addr();
-    let env_url = env::var(URL_PREFIX_ENV);
-    let url_prefix = env_url.as_deref().unwrap_or(DEFAULT_URL_PREFIX);
-    let url = format!(
-        "{}#{}{}",
-        url_prefix,
-        RX_PREFIX,
-        serde_json::to_string(&addr)?
-    );
-
+    let url = rx_url(&url_prefix(), &endpoint.addr())?;
     println!("URL: {url}");
 
-    let title = "QFTF - Waiting to receive...".to_string();
-    let mut ui = UI::create(&title, &url);
+    let title = "QFTF - Waiting to receive...";
+    let ui = UI::create(title, &url)?;
 
-    let (progress_sender, progress_receiver) = app::channel::<Progress>();
-
-    tokio::spawn(async move {
-        loop {
-            //  * listen on the endpoint, waiting for app to supply FT struct
-            let Some(incoming) = endpoint.accept().await else {
-                break;
-            };
-            let connection = match accept_connection(incoming).await {
-                Ok(connection) => connection,
-                Err(cause) => {
-                    warn!("error accepting connection: {}", cause);
-                    // if accept fails, we want to continue accepting connections
-                    continue;
-                }
-            };
-            let remote_id = &connection.remote_id();
-            info!("got connection from {}", remote_id);
-            let mut rs = match connection.accept_uni().await {
-                Ok(x) => x,
-                Err(cause) => {
-                    warn!("error accepting stream: {}", cause);
-                    // if accept_uni fails, we want to continue accepting connections
-                    continue;
-                }
-            };
-            info!("accepted stream from {}", remote_id);
-            // read tx json
-            let tx_json = rs.read_to_end(MAX_QR_BYTES).await?;
-            let tx_json = String::from_utf8(tx_json)?;
-            let transfer: FileTransfer = serde_json::from_str(&tx_json)?;
-
-            //  * connect to sender's endpoint, send token
-            let connection = endpoint.connect(transfer.addr, ALPN).await?;
-            info!("Connected!");
-            let (mut s, r) = connection.open_bi().await?;
-            s.write_all(&transfer.token).await?;
-
-            //  * receive the file over the connection (stream to disk)
-            let f = File::create_new(&transfer.name).await?;
-            copy_with_progress(r, f, |bytes_sent| {
-                let name = transfer.name.clone();
-                let size = transfer.size;
-                async move {
-                    progress_sender.send(Progress {
-                        name,
-                        bytes_sent,
-                        total_size: size,
-                        finished: false,
-                    });
-                }
-            })
-            .await?;
-            info!("Transfer complete!");
-            progress_sender.send(Progress {
+    run(
+        endpoint,
+        ui,
+        Direction::Receiving,
+        |endpoint, events| async move {
+            let download = wait_for_transfer(&endpoint).await?;
+            let transfer = download.transfer.clone();
+            let mut partial = PartialFile::create(transfer.file_name()?).await?;
+            events.send(Event::Started {
                 name: transfer.name,
-                bytes_sent: transfer.size,
-                total_size: transfer.size,
-                finished: true,
+                size: transfer.size,
             });
-            break;
-        }
-
-        Ok::<(), anyhow::Error>(())
-    });
-
-    ui.display_progress(Direction::Receving, progress_receiver);
-
-    println!("Done!");
-    Ok(())
+            download
+                .receive(&endpoint, &mut partial.file, report_progress(events))
+                .await?;
+            partial.complete = true;
+            Ok(())
+        },
+    )
+    .await
 }
 
 fn usage() -> ! {
@@ -462,50 +385,30 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroh::{EndpointAddr, SecretKey};
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
-    async fn copy_with_progress_copies_all_bytes_and_reports_progress() {
-        let data: Vec<u8> = (0..50_000u32).map(|i| i as u8).collect();
-        let mut output = Vec::new();
-        let mut updates = Vec::new();
+    async fn partial_file_is_deleted_unless_complete() -> Result<()> {
+        let dir = tempfile::tempdir()?;
 
-        let copied = copy_with_progress(&data[..], &mut output, |total| {
-            updates.push(total);
-            async {}
-        })
-        .await
-        .unwrap();
+        let abandoned = dir.path().join("abandoned");
+        let mut partial = PartialFile::create(&abandoned).await?;
+        partial.file.write_all(b"half of it").await?;
+        partial.file.flush().await?;
+        assert!(abandoned.exists());
+        drop(partial);
+        assert!(!abandoned.exists());
 
-        // All bytes copied, output is byte-identical to the input.
-        assert_eq!(copied, data.len() as u64);
-        assert_eq!(output, data);
+        let finished = dir.path().join("finished");
+        let mut partial = PartialFile::create(&finished).await?;
+        partial.file.write_all(b"all of it").await?;
+        partial.file.flush().await?;
+        partial.complete = true;
+        drop(partial);
+        assert_eq!(tokio::fs::read(&finished).await?, b"all of it");
 
-        // The input is larger than the 8KB buffer, so progress is reported in
-        // multiple chunks that increase monotonically and end at the total.
-        assert!(updates.len() > 1, "expected multiple progress updates");
-        assert!(updates.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(*updates.last().unwrap(), data.len() as u64);
-    }
-
-    #[test]
-    fn file_transfer_json_round_trips() {
-        // Pins the wire format shared with qft-web: serializing then
-        // deserializing a FileTransfer must yield an identical struct.
-        let id = SecretKey::generate().public();
-        let transfer = FileTransfer {
-            addr: EndpointAddr::new(id),
-            name: "example.txt".to_string(),
-            size: 12345,
-            token: [1, 2, 3, 4, 5, 6, 7, 8],
-        };
-
-        let json = serde_json::to_string(&transfer).unwrap();
-        let parsed: FileTransfer = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(parsed.addr, transfer.addr);
-        assert_eq!(parsed.name, transfer.name);
-        assert_eq!(parsed.size, transfer.size);
-        assert_eq!(parsed.token, transfer.token);
+        // and we never write over a file that's already there
+        assert!(PartialFile::create(&finished).await.is_err());
+        Ok(())
     }
 }
