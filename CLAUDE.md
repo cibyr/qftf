@@ -27,6 +27,10 @@ Two source files, and one Cargo feature that separates them:
 - `src/lib.rs` — the protocol, shared with qftf-web (which depends on this crate with `default-features = false`). It has the wire constants (`ALPN`, `TX_PREFIX`/`RX_PREFIX`, `MAX_QR_BYTES`, `TRANSFER_OK`), the `FileTransfer` struct, the QR-code URL builders (`tx_url`, `rx_url`), and each party's side of the handshake: `initiate` for the web app, `wait_for_receiver` + `Upload::send` for the sender, `wait_for_transfer` + `Download::receive` for the receiver. It must keep building for `wasm32-unknown-unknown`, so no filesystem, no GUI, and timers only via `n0_future::time`. **Changing the constants, the `FileTransfer` JSON, or the order of events on the wire is a breaking protocol change**, and released versions of qftf and qftf-web are in use.
 - `src/main.rs` — the desktop app, behind the default `gui` feature (FLTK, QR rendering, files, tokio runtime). `main` dispatches on argc: 0 args → `receive_file`, 1 arg → `send_file`.
 
+### Post-quantum key exchange
+
+Connections prefer the X25519MLKEM768 hybrid key exchange, so traffic a relay records today can't be decrypted later with a quantum computer. This is iroh's own support (1.7+), chosen by which TLS backend feature is on, and the library enables neither: the `gui` feature turns on `iroh/tls-aws-lc-rs` (no ring in the desktop build), and qftf-web turns on `iroh/tls-ring-ml-kem`, because aws-lc-rs doesn't build for wasm. Don't call `Builder::crypto_provider`; the presets pick the right one. Classical groups are still offered, so peers up to 1.0.0 connect without post-quantum protection, and only the key exchange is post-quantum — authentication is still Ed25519 endpoint keys. The library tests cover both the hybrid and the fallback.
+
 ### The three-party handshake
 
 There is no direct sender↔receiver discovery; the phone web app wires them together:

@@ -339,7 +339,10 @@ mod tests {
     use super::*;
     use iroh::endpoint::presets;
     use iroh::{RelayMode, SecretKey, TransportAddr};
+    use rustls::NamedGroup;
+    use rustls::crypto::{CryptoProvider, aws_lc_rs};
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn copy_with_progress_copies_all_bytes_and_reports_progress() {
@@ -449,7 +452,18 @@ mod tests {
 
     /// An endpoint that only talks to this machine, and how to reach it
     async fn local_endpoint() -> Result<(Endpoint, EndpointAddr)> {
-        let endpoint = Endpoint::builder(presets::Minimal)
+        local_endpoint_with(None).await
+    }
+
+    /// `provider` is the crypto to use instead of what the app gets from iroh
+    async fn local_endpoint_with(
+        provider: Option<CryptoProvider>,
+    ) -> Result<(Endpoint, EndpointAddr)> {
+        let mut builder = Endpoint::builder(presets::Minimal);
+        if let Some(provider) = provider {
+            builder = builder.crypto_provider(Arc::new(provider));
+        }
+        let endpoint = builder
             .relay_mode(RelayMode::Disabled)
             .alpns(vec![ALPN.to_vec()])
             .bind()
@@ -574,6 +588,74 @@ mod tests {
         assert_eq!(r.read_to_end(100).await?, b"hello");
         connection.close(VarInt::from_u32(TRANSFER_OK), b"done");
         timeout(Duration::from_secs(30), sender).await???;
+        Ok(())
+    }
+
+    /// What 1.0.0 and earlier have: no post-quantum key exchange
+    fn classical_only() -> Option<CryptoProvider> {
+        let mut provider = aws_lc_rs::default_provider();
+        provider
+            .kx_groups
+            .retain(|group| group.name() != NamedGroup::X25519MLKEM768);
+        Some(provider)
+    }
+
+    /// A peer that will do the post-quantum key exchange or nothing
+    fn post_quantum_only() -> Option<CryptoProvider> {
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
+        Some(provider)
+    }
+
+    /// What the app has
+    const OURS: Option<CryptoProvider> = None;
+
+    /// Whether a client and a server with these providers can talk
+    async fn can_connect(
+        client: Option<CryptoProvider>,
+        server: Option<CryptoProvider>,
+    ) -> Result<bool> {
+        let (client, _) = local_endpoint_with(client).await?;
+        let (server, server_addr) = local_endpoint_with(server).await?;
+        let accepting = tokio::spawn(async move {
+            let connection = accept(&server).await?;
+            let mut stream = connection.accept_uni().await?;
+            stream.read_to_end(100).await?;
+            anyhow::Ok(())
+        });
+
+        let attempt = async {
+            let connection = client.connect(server_addr, ALPN).await?;
+            let mut stream = connection.open_uni().await?;
+            stream.write_all(b"hello").await?;
+            stream.finish()?;
+            stream.stopped().await?;
+            anyhow::Ok(())
+        };
+        let connected = matches!(timeout(Duration::from_secs(10), attempt).await, Ok(Ok(())));
+        if connected {
+            timeout(Duration::from_secs(30), accepting).await???;
+        } else {
+            accepting.abort();
+        }
+        Ok(connected)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connections_use_the_post_quantum_key_exchange() -> Result<()> {
+        // We offer it, and we accept it
+        assert!(can_connect(OURS, post_quantum_only()).await?);
+        assert!(can_connect(post_quantum_only(), OURS).await?);
+        // The test means something: without it on one side, that peer is stuck
+        assert!(!can_connect(classical_only(), post_quantum_only()).await?);
+        assert!(!can_connect(post_quantum_only(), classical_only()).await?);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn older_versions_can_still_connect() -> Result<()> {
+        assert!(can_connect(OURS, classical_only()).await?);
+        assert!(can_connect(classical_only(), OURS).await?);
         Ok(())
     }
 }
